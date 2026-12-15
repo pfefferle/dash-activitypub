@@ -2,17 +2,19 @@
 """Download the specs and build the docset, see README.md."""
 
 import argparse, json, os, shutil, sqlite3, sys, tarfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from functools import partial
 from html import escape
 from builder import fep, socialcg, w3c
 from builder.common import CACHE, ROOT, Page, parse
-from builder.convert import convert, normalize
+from builder.convert import convert, local_paths
 
 STATIC = os.path.join(ROOT, 'static')
 DOCSET = os.path.join(ROOT, 'ActivityPub.docset')
 CONTENTS = os.path.join(DOCSET, 'Contents')
 RESOURCES = os.path.join(CONTENTS, 'Resources')
 DOCUMENTS = os.path.join(RESOURCES, 'Documents')
+LOADERS = {'w3c': w3c.load, 'socialcg': socialcg.load, 'fep': fep.load}
 COMPLETE = os.path.join(CACHE, 'complete')  # exists if all downloads succeeded
 
 
@@ -28,7 +30,7 @@ def download(specs):
     open(COMPLETE, 'w').close()
 
 
-def load_index(pages, feps):
+def build_index(pages, feps):
     """The main page of the docset."""
     html = '<h1>ActivityPub</h1>'
     for group, title in (('w3c', 'W3C specifications'), ('socialcg', 'SocialCG documents')):
@@ -38,34 +40,29 @@ def load_index(pages, feps):
     for status in ('FINAL', 'DRAFT', 'WITHDRAWN'):
         html += '<h3>%s</h3><ul>%s</ul>' % (status.capitalize(), ''.join(
             '<li><a href="fep/fep-%s.html">FEP-%s: %s</a></li>' % (fep['slug'], fep['slug'], escape(fep['title'])) for fep in feps if fep['status'] == status))
-    return Page('index.html', 'ActivityPub', None, parse(html), None, 'index')
+    return convert(Page('index.html', 'ActivityPub', None, parse(html), None, 'index'), {})
 
 
-def load(specs):
-    """Load and convert all pages."""
+def build_page(local, job):
+    """Load and convert one page. Returns the page and an error message, one of them is None."""
+    group, source = job
+    try:
+        return convert(LOADERS[group](source), local), None
+    except (ValueError, OSError) as error:
+        return None, '%s: %s' % (source.get('file') or source['slug'], error)
+
+
+def build(specs):
     feps = fep.index()
-    pages, errors = [], []
-    jobs = [(w3c.load if spec['group'] == 'w3c' else socialcg.load, spec) for spec in specs]
-    for load_page, source in jobs + [(fep.load, meta) for meta in feps]:
-        try:
-            pages.append(load_page(source))
-        except (ValueError, OSError) as error:
-            errors.append('%s: %s' % (source.get('file') or source['slug'], error))
-
-    local = {normalize(page.url): page.path for page in pages}
-    for spec in specs:
-        for alias in spec.get('aliases', []):
-            local[normalize(alias)] = '%s/%s.html' % (spec['group'], spec['file'])
-
-    pages.append(load_index(pages, feps))
-    for page in pages:
-        try:
-            convert(page, local)
-        except ValueError as error:
-            errors.append('%s: %s' % (page.path, error))
+    jobs = [(spec['group'], spec) for spec in specs] + [('fep', meta) for meta in feps]
+    # parsing takes most of the time, so use all CPU cores
+    with ProcessPoolExecutor() as pool:
+        results = list(pool.map(partial(build_page, local_paths(specs, feps)), jobs, chunksize=4))
+    errors = [error for _, error in results if error]
     if errors:
         sys.exit('\n'.join(errors))
-    return pages
+    pages = [page for page, _ in results]
+    return pages + [build_index(pages, feps)]
 
 
 def copy(source, target):
@@ -81,7 +78,7 @@ def write(pages):
         target = os.path.join(DOCUMENTS, page.path)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, 'w', encoding='utf-8') as fp:
-            fp.write(str(page.soup))
+            fp.write(page.html)
         for path, source in page.files.items():
             copy(source, os.path.join(DOCUMENTS, path))
 
@@ -117,7 +114,7 @@ def main():
         sys.exit('no complete download found, run build.py without --cached')
 
     # convert everything first, so that a failure leaves the docset untouched
-    write(load(specs))
+    write(build(specs))
     pack()
 
 

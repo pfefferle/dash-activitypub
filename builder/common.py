@@ -1,6 +1,6 @@
 """Helpers for all sources."""
 
-import os, re, subprocess, time
+import os, re, shutil, subprocess, time
 from urllib.request import Request, urlopen
 from bs4 import BeautifulSoup
 from markdown_it import MarkdownIt
@@ -15,20 +15,34 @@ markdown = (MarkdownIt('commonmark', {'html': True, 'linkify': True})
             .use(footnote_plugin).use(tasklists_plugin))
 
 
-def fetch(url):
+def retry(url, download):
     for attempt in range(3):
         try:
-            with urlopen(Request(url, headers={'User-Agent': 'dash-activitypub'}), timeout=60) as response:
-                return response.read()
-        except OSError as error:
+            return download()
+        except (OSError, subprocess.SubprocessError) as error:
             if attempt == 2:
                 raise SystemExit('%s: %s' % (url, error))
             time.sleep(5 * (attempt + 1))
 
 
+def fetch(url):
+    def download():
+        with urlopen(Request(url, headers={'User-Agent': 'dash-activitypub'}), timeout=60) as response:
+            return response.read()
+    return retry(url, download)
+
+
 def clone(url, *path):
+    target = os.path.join(CACHE, *path)
+
+    def download():
+        shutil.rmtree(target, ignore_errors=True)  # left over from a failed attempt
+        subprocess.run(command, check=True, timeout=120)
+
     print('clone', url, flush=True)
-    subprocess.run(['git', 'clone', '--quiet', '--depth', '1', url, os.path.join(CACHE, *path)], check=True)
+    # without symlinks, because they could point to files outside of the repository
+    command = ['git', 'clone', '--quiet', '--depth', '1', '--config', 'core.symlinks=false', url, target]
+    retry(url, download)
 
 
 def save(content, *path):
@@ -38,8 +52,16 @@ def save(content, *path):
         fp.write(content)
 
 
+def cached(*path):
+    """The path of a downloaded file. The documents must not reference files outside of the cache."""
+    source = os.path.normpath(os.path.join(CACHE, *path))
+    if not source.startswith(CACHE + os.sep) or not os.path.isfile(source):
+        raise ValueError('file not found: %s' % os.path.join(*path))
+    return source
+
+
 def read(*path):
-    with open(os.path.join(CACHE, *path), encoding='utf-8') as fp:
+    with open(cached(*path), encoding='utf-8') as fp:
         return fp.read()
 
 
@@ -65,7 +87,8 @@ class Page:
         self.path = path      # relative to the Documents folder
         self.name = name
         self.url = url        # online version
-        self.soup = soup
+        self.soup = soup      # replaced by the html after the conversion
+        self.html = None
         self.assets = assets  # folder of the relative images
         self.group = group
         self.files = {}       # images to copy: target => source

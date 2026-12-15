@@ -4,15 +4,23 @@ import os, posixpath, re
 from urllib.parse import quote, unquote, urldefrag, urljoin
 from bs4 import Comment
 from . import fep
-from .common import CACHE, slugify, text
+from .common import cached, slugify, text
 
 # Replaced by the sidebar of Dash, or useless offline.
-CHROME = 'script, style, link, iframe, #toc, #back-to-top, #respec-ui, .remove, .head img, .secno:empty'
+CHROME = 'script, style, link, iframe, object, embed, form, base, #toc, #back-to-top, #respec-ui, .remove, .head img, .secno:empty'
 
 
 def normalize(url):
     url = re.sub(r'^https?://(www\.)?', '', urldefrag(url)[0])
     return re.sub(r'(/index)?(\.html)?/?$', '', url)
+
+
+def local_paths(specs, feps):
+    """The pages of the docset by their online versions."""
+    local = {normalize(url): '%s/%s.html' % (spec['group'], spec['file'])
+             for spec in specs for url in [spec['url']] + spec.get('aliases', [])}
+    local.update({normalize(fep.URL % (meta['slug'], meta['slug'])): 'fep/fep-%s.html' % meta['slug'] for meta in feps})
+    return local
 
 
 def slugify_fep(value):
@@ -27,7 +35,6 @@ def add_anchor(soup, tag, type, name):
 
 def rewrite_links(page, local):
     root = posixpath.dirname(page.path)
-    paths = set(local.values())
     for a in page.soup.find_all('a', href=True):
         href = a['href'].strip()
         if href.startswith('#') or not page.url:
@@ -35,9 +42,14 @@ def rewrite_links(page, local):
         url = urljoin(page.url, href)
         target, anchor = urldefrag(url)
         match = fep.LINK.match(target)
-        path = 'fep/fep-%s.html' % match[1].lower() if match else local.get(normalize(url))
+        if match:
+            # there are several URLs for the same FEP
+            slug = match[1].lower()
+            path = local.get(normalize(fep.URL % (slug, slug)))
+        else:
+            path = local.get(normalize(url))
         # the header links to the official versions
-        if path in paths and not a.find_parent(class_=['head', 'meta']):
+        if path and not a.find_parent(class_=['head', 'meta']):
             url = posixpath.relpath(path, root) + ('#' + anchor if anchor else '')
         a['href'] = url
 
@@ -48,9 +60,7 @@ def collect_images(page):
     for img in page.soup.find_all('img', src=True):
         if re.match(r'(https?:)?//|data:', img['src']):
             continue
-        source = os.path.normpath(os.path.join(page.assets, unquote(img['src'])))
-        if not source.startswith(CACHE + os.sep) or not os.path.isfile(source):
-            raise ValueError('image not found: %s' % img['src'])
+        source = cached(page.assets, unquote(img['src']))
         target = posixpath.join('images', stem, os.path.basename(source))
         page.files[posixpath.join(root, target)] = source
         img['src'] = quote(target)
@@ -67,6 +77,8 @@ def convert(page, local):
     for tag in soup.find_all(True):
         for attribute in [name for name in tag.attrs if name.lower().startswith('on')]:
             del tag[attribute]
+    for a in soup.find_all('a', href=re.compile(r'^\s*(javascript|vbscript|data):', re.I)):
+        del a['href']
 
     page.entries.append((page.name, 'Extension' if page.group == 'fep' else 'Guide', page.path))
     rewrite_links(page, local)
@@ -116,3 +128,7 @@ def convert(page, local):
     if page.url:
         # "Open Online Page" in Dash
         soup.html.insert(0, Comment(' Online page at %s ' % page.url))
+
+    # the soup is slow to copy between processes
+    page.html, page.soup = str(soup), None
+    return page
